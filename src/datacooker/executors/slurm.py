@@ -27,8 +27,17 @@ class SlurmExecutor:
     # CSSB cluster's: cpu-long-q is its only uncapped cpu QOS (cpu-standard-q is throttled to
     # ~3-4 nodes, which serialized an 8-shard array into 2 waves). Nodes to avoid go in
     # DATACOOKER_EXCLUDE_NODES (e.g. ones whose /dev/shm cannot hold joblib's semaphores).
+    # A cluster that refuses --mem on cpu jobs and hands out DefMemPerCPU per core instead sets
+    # DATACOOKER_MEM_PER_CPU_MB to that number: the request then drops --mem and asks for the cores
+    # the memory needs (BioAI: cpu / qos long / 4320 MB a core).
     partition: str = field(default_factory=lambda: os.environ.get("DATACOOKER_PARTITION", "cpu-long"))
     qos: str = field(default_factory=lambda: os.environ.get("DATACOOKER_QOS", "cpu-long-q"))
+    mem_per_cpu_mb: int = field(
+        default_factory=lambda: int(os.environ.get("DATACOOKER_MEM_PER_CPU_MB", "0"))
+    )
+    max_cpus: int = field(
+        default_factory=lambda: int(os.environ.get("DATACOOKER_MAX_CPUS", "0"))
+    )  # cores on one node: a request past it never schedules
     log_dir: Path | None = None
     pixi_manifest: Path | None = None   # defaults to repo/pyproject.toml
     submit: bool = True                 # False -> dry run (write scripts, no sbatch)
@@ -77,8 +86,8 @@ class SlurmExecutor:
             "#!/bin/bash\n"
             f"#SBATCH -J {name}\n"
             f"#SBATCH -p {self.partition}\n"
-            f"#SBATCH --qos={self.qos}\n"
-            f"#SBATCH -o {self.log_dir}/{out_pat}.out\n"
+            + (f"#SBATCH --qos={self.qos}\n" if self.qos else "")
+            + f"#SBATCH -o {self.log_dir}/{out_pat}.out\n"
             f"#SBATCH -e {self.log_dir}/{out_pat}.err\n"
             "set -euo pipefail\n"
             f"cd {shlex.quote(str(self.repo))}\n"
@@ -104,7 +113,13 @@ class SlurmExecutor:
 
     def _sbatch(self, script: Path, name: str, mem_gb: int, cores: int,
                 depends_on: tuple[str, ...], array: str | None) -> str | None:
-        cmd = ["sbatch", "--parsable", f"--mem={mem_gb}g", f"-c{cores}"]
+        if self.mem_per_cpu_mb:
+            cores = max(cores, -(-mem_gb * 1024 // self.mem_per_cpu_mb))
+            if self.max_cpus:
+                cores = min(cores, self.max_cpus)
+            cmd = ["sbatch", "--parsable", f"-c{cores}"]
+        else:
+            cmd = ["sbatch", "--parsable", f"--mem={mem_gb}g", f"-c{cores}"]
         if excluded := os.environ.get("DATACOOKER_EXCLUDE_NODES"):
             cmd.append(f"--exclude={excluded}")
         if array is not None:
